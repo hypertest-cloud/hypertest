@@ -1,62 +1,9 @@
-# CLAUDE.md
+# Architecture
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Hypertest is a cloud-based test distribution system that runs each test file in a separate Lambda function for maximum parallelization. Built as a TypeScript monorepo. Package layout and key files: see `AGENTS.md`.
 
-## Development Commands
+## Plugin System
 
-```bash
-# Install dependencies
-npm i
-
-# Build all packages (from root)
-npm run build
-
-# Build specific package
-npm run build --workspace=packages/core
-
-# Lint all packages
-npm run lint
-
-# Lint specific package
-npm run lint --workspace=packages/core
-
-# Build Docker image for Playwright tests
-npm run docker
-
-# Run all tests
-npm test
-
-# Run tests for a specific package
-npm test --workspace=packages/core
-```
-
-### CLI Commands (run from playground or user project)
-```bash
-npx hypertest init                # Create hypertest.config.js interactively
-npx hypertest deploy              # Deploy tests to cloud (builds + pushes image to ECR + updates Lambda)
-npx hypertest invoke              # Run tests in cloud
-npx hypertest invoke --dry-run    # Simulate invoke without Lambda calls
-npx hypertest invoke --quiet      # Plain text output — no Ink UI (use in CI/non-TTY)
-npx hypertest doctor              # Validate configuration and cloud provider setup
-```
-
-## Project Architecture
-
-Hypertest is a cloud-based test distribution system that runs each test file in a separate Lambda function for maximum parallelization. Built as a TypeScript monorepo.
-
-### Package Structure
-- **core**: CLI entry point (`hypertest` binary) and orchestration logic
-- **types**: Shared TypeScript interfaces (`TestRunnerPluginDefinition`, `CloudProviderPluginDefinition`)
-- **plugin-playwright**: Playwright test framework integration
-- **runner-aws-playwright**: Lambda handler code that executes Playwright tests
-- **provider-cloud-aws**: AWS cloud provider (ECR, Lambda, S3)
-- **playground**: Example implementation for testing
-- **docs**: VitePress documentation site
-- **internal-playwright-container**: Container utilities for Playwright in Lambda
-
-Note: `types` must build first (see workspace ordering in root `package.json`).
-
-### Plugin System
 Two plugin interfaces in `types`:
 
 **TestRunnerPlugin** (`test-runner-plugin.ts`):
@@ -73,7 +20,7 @@ Two plugin interfaces in `types`:
 - `updateLambdaImage()`: Update Lambda with new image
 - `uploadRunResult(runId, content)`: Upload serialized results file to cloud storage at `{runId}/{resultsFileName}` (default: `hypertest.results.json`)
 
-### Execution Flow
+## Execution Flow
 
 **Deploy** (`packages/core/src/index.ts`):
 1. Pull base image from ECR
@@ -89,23 +36,10 @@ Two plugin interfaces in `types`:
 4. Invoke Lambdas concurrently (up to `concurrency` limit) using manifest payloads
 5. Write results file locally (CWD) and upload to cloud storage at `{runId}/{resultsFileName}` (default: `hypertest.results.json`)
 
-### Key Files
-- CLI entry: `packages/core/src/cli.tsx`
-- Core orchestration: `packages/core/src/index.ts`
-- Events system: `packages/core/src/events.ts`
-- Type definitions: `packages/types/src/index.ts`
-- Run result types: `packages/types/src/run-result.ts` (`HypertestRunResult`, `HypertestTestResult`)
-- Event types: `packages/types/src/events.ts` (`HypertestEvents`, `HypertestEvent`, `DeployStep`)
-- Lambda handler: `packages/runner-aws-playwright/src/index.ts`
-- Playwright report parser: `packages/runner-aws-playwright/src/utils/parsePlaywrightReport.ts`
+## Configuration
 
-### Platform Compatibility (Windows)
-- Test scripts use quoted glob patterns (`"src/__tests__/**/*.test.ts"`) so Node 22 expands them — never bash `$(find ...)` syntax
-- `spawn()` calls in `runCommand.ts` use `{ shell: true }` instead of `spawn('sh', ['-c', cmd])` so they work on both Unix and Windows
-- `deployStarted` flag in `cli.tsx` prevents calling `reporter.abort()` after Ink has already mounted — only abort when `setupHypertest()` itself throws (before any events are emitted)
-
-### Configuration
 Projects use `hypertest.config.js`:
+
 ```javascript
 import { defineConfig } from '@hypertest-cloud/core';
 import playwright from '@hypertest-cloud/plugin-playwright';
@@ -125,67 +59,41 @@ export default defineConfig({
 });
 ```
 
-### Events System
+## Events System
+
 Core emits typed events via `HypertestEvents` (`packages/types/src/events.ts`).
 Pass custom `events` to `setupHypertest()` to hook into: `run:start`, `run:end`, `test:start`, `test:end`, `deploy:step`, `doctor:check`, `doctor:done`.
 `packages/core/src/cli.tsx` consumes these events for terminal output via a reporter selected at runtime: Ink (rich TUI) when stdout is a TTY and `--quiet` is not passed; plain text otherwise. Both implement the `Reporter` interface (`packages/core/src/ui/reporters/`).
 
-### Two-Stream Output Architecture
+## Two-Stream Output Architecture
+
 hypertest has two separate output streams that must not be mixed:
 - **Event bus** (`HypertestEvents`): lifecycle signals driving the terminal UI (Ink or plain reporter)
 - **Logger** (`config.logger`, Winston): operational/debug messages routed to stderr
 
 When Ink is active (`silent=true` in `setupHypertest`), `config.logger.silent` is set to `true` automatically — this prevents Winston stderr writes from corrupting Ink's cursor-position tracking. The logger is fully functional in non-TTY and `--quiet` modes. See `packages/core/src/index.ts` and `packages/core/src/logger.ts`.
 
-### Drift Detection
+## Drift Detection
+
 On invoke, hypertest hashes local test dir and compares with deployed manifest hash.
 Control behavior via `driftDetectionPolicy` config option:
 - `'warning'` (default): emit log warning and continue
 - `'error'`: throw and abort
 - `'silence'`: ignore
 
-### Artifact Handling
+## Artifact Handling
+
 Tests use `HT_TEST_ARTIFACTS_OUTPUT_PATH` environment variable for cloud artifact storage:
+
 ```javascript
 await page.screenshot({
   path: `${process.env.HT_TEST_ARTIFACTS_OUTPUT_PATH}/screenshots/test.png`,
 });
 ```
 
-### Dev / Demo Mode
-Set `HYPERTEST_DEV=true` to run the CLI with mocked data — no AWS credentials needed.
-Useful for developing the Ink UI without a real cloud deployment.
+## Dev / Demo Mode
 
-```bash
-HYPERTEST_DEV=true npx hypertest invoke   # Simulated run with 14 mock tests
-HYPERTEST_DEV=true npx hypertest deploy   # Simulated deploy steps
-HYPERTEST_DEV_SPEED=5                     # Speed multiplier (default 10×); lower = slower animation
-```
-
-## Testing
-
-```bash
-npm test --workspace=packages/core   # ~90 unit tests
-```
-
-Uses Node's built-in test runner with `tsx/esm` for TypeScript + JSX and `ink-testing-library` for Ink component tests.
-
-```
-src/__tests__/
-├── apps/              # InvokeApp, DeployApp, DoctorApp
-├── components/        # TestRow, InvokeSummary, DoctorCheck, StepList, …
-├── reporters/         # plainReporter, pickReporter
-├── events.test.ts
-├── init.test.ts
-├── parseTestResult.test.ts
-└── theme.test.ts
-```
-
-## Code Quality
-
-- **Biome**: Linting and formatting (`biome.json` - all rules enabled except a11y)
-- **TypeScript**: Strict mode, ES2016 target, NodeNext module resolution
-- **npm workspaces**: Monorepo management
+Set `HYPERTEST_DEV=true` to run the CLI with mocked data — no AWS credentials needed. Useful for developing the Ink UI without a real cloud deployment. Commands: see `AGENTS.md`.
 
 ## CI/CD Workflows
 
